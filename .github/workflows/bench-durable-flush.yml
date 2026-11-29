@@ -1,0 +1,139 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Benchmark-only workflow for the durable segment flush PR. Lives on bench/** branches of a fork; not for upstream.
+# Compares, on one Linux runner:
+#   base   - master before any sync change (PR merge base)
+#   oldpr  - #20263 as currently pushed (per-writer syncs)
+#   new    - this branch (one sync of the finished segment), with durableOutput=true and durableOutput=false
+name: bench-durable-flush
+on:
+  push:
+    branches: [ 'bench/**' ]
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      BASE_SHA: 5899d8dd4d3dab5e245702ce11d8d88cf9a81271
+      OLDPR_SHA: f2bddeb1234555f61cdb3de7a146058040594671
+      MVN_FLAGS: >-
+        -B -pl pinot-perf -am package -DskipTests -Dcheckstyle.skip -Dspotless.check.skip
+        -Dspotless.apply.skip -Dlicense.skip -Denforcer.skip -Djacoco.skip -Drat.skip -Dmaven.javadoc.skip
+      JVM_APPEND: >-
+        -XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.nio=ALL-UNNAMED
+        --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: temurin
+          cache: maven
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
+      - name: Record environment
+        run: |
+          mkdir -p results
+          {
+            uname -a; nproc; free -g; df -hT /tmp; java -version 2>&1
+            echo "base=$BASE_SHA oldpr=$OLDPR_SHA new=$(git rev-parse HEAD)"
+            sysctl vm.dirty_background_ratio vm.dirty_ratio vm.dirty_expire_centisecs vm.dirty_writeback_centisecs
+          } > results/env.txt
+          cat results/env.txt
+      - name: Build new
+        run: ./mvnw $MVN_FLAGS
+      - name: Build oldpr and base
+        run: |
+          # Both use the benchmark as it was before the durableOutput param existed (base has no benchmark at all).
+          for side in oldpr base; do
+            sha_var="${side^^}_SHA"
+            git worktree add --detach "../$side" "${!sha_var}"
+            cp .github/bench/BenchmarkSegmentCreation.legacy.java.txt \
+              "../$side/pinot-perf/src/main/java/org/apache/pinot/perf/BenchmarkSegmentCreation.java"
+            (cd "../$side" && ./mvnw $MVN_FLAGS)
+          done
+      - name: JMH timing (warmup 1, 5 iterations per config)
+        run: |
+          parent="$(cd .. && pwd)"
+          for combo in base:: oldpr:: new:true new:false; do
+            IFS=: read -r side durable _ <<< "$combo"
+            if [ "$side" = new ]; then tree="$PWD"; else tree="$parent/$side"; fi
+            extra=""; tag="$side"
+            if [ -n "$durable" ]; then extra="-p _durableOutput=$durable"; tag="$side-durable_$durable"; fi
+            for cfg in 2000000:512 500000:64; do
+              IFS=: read -r rows len <<< "$cfg"
+              echo "::group::$tag rows=$rows len=$len"
+              (cd "$tree" && java -Xms4G -Xmx10G -cp "$tree/pinot-perf/target/pinot-perf-pkg/lib/*" \
+                org.openjdk.jmh.Main org.apache.pinot.perf.BenchmarkSegmentCreation \
+                -p _numRows=$rows -p _rawPayloadLength=$len $extra -wi 1 -i 5 -f 1 \
+                -rf json -rff "$OLDPWD/results/jmh-$tag-$rows-$len.json" -jvmArgsAppend="$JVM_APPEND") \
+                > "results/jmh-$tag-$rows-$len.txt" 2>&1 \
+                || echo "::warning::JMH run failed for $tag $rows $len (see results/jmh-$tag-$rows-$len.txt)"
+              grep -E '^BenchmarkSegmentCreation' "results/jmh-$tag-$rows-$len.txt" || true
+              echo "::endgroup::"
+            done
+          done
+      - name: Sync-call trace (one build per side, 2M rows x 512B; every fsync/msync with file and duration)
+        run: |
+          command -v strace || (sudo apt-get update -qq && sudo apt-get install -y -qq strace)
+          parent="$(cd .. && pwd)"
+          for combo in base:: oldpr:: new:true; do
+            IFS=: read -r side durable _ <<< "$combo"
+            if [ "$side" = new ]; then tree="$PWD"; else tree="$parent/$side"; fi
+            extra=""; tag="$side"
+            if [ -n "$durable" ]; then extra="-p _durableOutput=$durable"; tag="$side-durable_$durable"; fi
+            echo "::group::$tag"
+            (cd "$tree" && strace -f --seccomp-bpf -tt -T -y -e trace=fsync,fdatasync,msync \
+              -o "$OLDPWD/results/calls-$tag.txt" \
+              java -Xms4G -Xmx10G -cp "$tree/pinot-perf/target/pinot-perf-pkg/lib/*" org.openjdk.jmh.Main \
+              org.apache.pinot.perf.BenchmarkSegmentCreation -p _numRows=2000000 -p _rawPayloadLength=512 $extra \
+              -wi 0 -i 1 -f 1 -jvmArgsAppend="$JVM_APPEND") > "results/strace-jmh-$tag.txt" 2>&1 \
+              || echo "::warning::strace run failed for $tag (see results/strace-jmh-$tag.txt)"
+            python3 .github/bench/parse_strace.py "results/calls-$tag.txt" | tee "results/calls-summary-$tag.txt"
+            echo "::endgroup::"
+          done
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            cat results/env.txt 2>/dev/null
+            echo; echo "== JMH (avg time per segment build; lower is better)"
+            for f in results/jmh-*.txt; do
+              tag=${f#results/jmh-}; tag=${tag%.txt}
+              printf '%-36s ' "$tag"; grep -E '^BenchmarkSegmentCreation\.' "$f" | grep -v ':' | head -1 || echo "(no result)"
+            done
+            for f in results/calls-summary-*.txt; do
+              tag=${f#results/calls-summary-}; tag=${tag%.txt}
+              echo; echo "== sync calls: $tag (1 build, 2M rows x 512B)"
+              head -40 "$f"
+            done
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: bench-results
+          path: results/
