@@ -1,0 +1,85 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+
+# Benchmark-only workflow for the segment disk CRC check. Lives on a bench/** branch of a fork; not for upstream.
+# Measures CrcUtils.computeCrcFromDisk (direct I/O) against CrcUtils.computeCrc (page cache) on one Linux runner.
+name: bench-disk-crc
+on:
+  push:
+    branches: [ 'bench/segment-disk-crc' ]
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MVN_FLAGS: >-
+        -B -pl pinot-perf -am package -DskipTests -Dcheckstyle.skip -Dspotless.check.skip
+        -Dspotless.apply.skip -Dlicense.skip -Denforcer.skip -Djacoco.skip -Drat.skip -Dmaven.javadoc.skip
+      JVM_APPEND: >-
+        -XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.nio=ALL-UNNAMED
+        --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: temurin
+          cache: maven
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
+      - name: Record environment
+        run: |
+          mkdir -p results
+          {
+            uname -a; nproc; free -g; df -hT /tmp; java -version 2>&1
+            echo "head=$(git rev-parse HEAD)"
+            lsblk -o NAME,SIZE,TYPE,MOUNTPOINT,MODEL,ROTA,LOG-SEC,PHY-SEC
+          } > results/env.txt
+          cat results/env.txt
+      - name: Raw direct-read throughput of the disk (dd, 1 GiB)
+        run: |
+          dd if=/dev/urandom of=/tmp/ddtest bs=1M count=1024 status=none
+          sync
+          { dd if=/tmp/ddtest of=/dev/null bs=1M iflag=direct 2>&1 | tail -1; } | tee results/dd.txt
+          rm -f /tmp/ddtest
+      - name: Build
+        run: ./mvnw $MVN_FLAGS
+      - name: JMH (warmup 2, 10 iterations, 256 MiB / 1 GiB / 4 GiB)
+        run: |
+          java $JVM_APPEND -jar pinot-perf/target/benchmarks.jar BenchmarkSegmentDiskCrc \
+            -p _segmentSizeMb=256,1024,4096 -wi 2 -i 10 -f 1 -jvmArgsAppend "$JVM_APPEND" \
+            -rf json -rff results/jmh.json 2>&1 | tee results/jmh.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Segment disk CRC benchmark'
+            echo '```'
+            cat results/dd.txt 2>/dev/null
+            grep -E '^Benchmark|BenchmarkSegmentDiskCrc\.' results/jmh.txt | tail -8
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: bench-results
+          path: results/
