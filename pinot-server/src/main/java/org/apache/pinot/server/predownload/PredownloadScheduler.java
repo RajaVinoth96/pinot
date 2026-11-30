@@ -40,10 +40,13 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import javax.annotation.Nullable;
 import org.apache.commons.configuration2.PropertiesConfiguration;
 import org.apache.commons.io.FileUtils;
+import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
+import org.apache.pinot.core.data.manager.SegmentDiskCrcVerifier;
 import org.apache.pinot.server.conf.ServerConf;
 import org.apache.pinot.server.starter.ServerMetricsInitUtils;
 import org.apache.pinot.server.starter.helix.HelixInstanceDataManagerConfig;
@@ -373,14 +376,16 @@ public class PredownloadScheduler {
       try {
         File untaredSegDir = downloadAndStreamUntarWithRateLimit(predownloadSegmentInfo, tempRootDir,
             _instanceDataManagerConfig.getStreamSegmentDownloadUntarRateLimit());
-        moveSegment(predownloadSegmentInfo, untaredSegDir);
+        File indexDir = moveSegment(predownloadSegmentInfo, untaredSegDir);
+        verifyPredownloadedSegmentFromDisk(predownloadSegmentInfo, indexDir, null, tempRootDir);
       } finally {
         FileUtils.deleteQuietly(tempRootDir);
       }
     } else {
       try {
         File tarFile = downloadAndDecrypt(predownloadSegmentInfo, tempRootDir);
-        untarAndMoveSegment(predownloadSegmentInfo, tarFile, tempRootDir);
+        File indexDir = untarAndMoveSegment(predownloadSegmentInfo, tarFile, tempRootDir);
+        verifyPredownloadedSegmentFromDisk(predownloadSegmentInfo, indexDir, tarFile, tempRootDir);
       } finally {
         FileUtils.deleteQuietly(tempRootDir);
       }
@@ -410,14 +415,16 @@ public class PredownloadScheduler {
         File untaredSegDir = SegmentFetcherFactory.fetchAndStreamUntarToLocal(segmentName, _peerDownloadScheme,
             uriSupplier, tempRootDir, _instanceDataManagerConfig.getStreamSegmentDownloadUntarRateLimit());
         LOGGER.info("Downloaded and untarred segment: {} from peers to: {}", segmentName, untaredSegDir);
-        moveSegment(predownloadSegmentInfo, untaredSegDir);
+        File indexDir = moveSegment(predownloadSegmentInfo, untaredSegDir);
+        verifyPredownloadedSegmentFromDisk(predownloadSegmentInfo, indexDir, null, tempRootDir);
       } else {
         File segmentTarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_GZ_FILE_EXTENSION);
         SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(segmentName, _peerDownloadScheme, uriSupplier,
             segmentTarFile, predownloadSegmentInfo.getCrypterName());
         LOGGER.info("Downloaded segment: {} from peers to: {}, file length: {}", segmentName, segmentTarFile,
             segmentTarFile.length());
-        untarAndMoveSegment(predownloadSegmentInfo, segmentTarFile, tempRootDir);
+        File indexDir = untarAndMoveSegment(predownloadSegmentInfo, segmentTarFile, tempRootDir);
+        verifyPredownloadedSegmentFromDisk(predownloadSegmentInfo, indexDir, segmentTarFile, tempRootDir);
       }
     } finally {
       FileUtils.deleteQuietly(tempRootDir);
@@ -501,6 +508,42 @@ public class PredownloadScheduler {
           predownloadSegmentInfo.getTableNameWithType());
       throw e;
     }
+  }
+
+  /// When enabled by [InstanceDataManagerConfig#shouldVerifySegmentCrcFromDisk()], checks the predownloaded segment
+  /// against its recorded CRC (from ZK, or from its `creation.meta` while ZK has none) by reading it back from disk
+  /// with direct I/O. The server loads a predownloaded segment as an existing local copy, comparing only the recorded
+  /// CRCs, so this is the only point where its bytes on disk are checked.
+  ///
+  /// On a mismatch the segment is untarred again from the local tar, when there is one, and checked once more. If it
+  /// still does not match, it is deleted and the download fails: the predownloader then tries peers, and otherwise
+  /// the server downloads the segment itself when it starts.
+  private void verifyPredownloadedSegmentFromDisk(PredownloadSegmentInfo predownloadSegmentInfo, File indexDir,
+      @Nullable File tarFile, File tempRootDir)
+      throws IOException {
+    if (!_instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()) {
+      return;
+    }
+    String segmentName = predownloadSegmentInfo.getSegmentName();
+    String tableNameWithType = predownloadSegmentInfo.getTableNameWithType();
+    long zkCrc = predownloadSegmentInfo.getCrc();
+    long expectedCrc = zkCrc >= 0 ? zkCrc : SegmentDiskCrcVerifier.readCrcFromCreationMeta(indexDir);
+    ServerMetrics serverMetrics = ServerMetrics.get();
+    if (SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, tableNameWithType, segmentName, serverMetrics)) {
+      return;
+    }
+    if (tarFile != null && tarFile.exists()) {
+      LOGGER.warn("Untarring segment: {} of table: {} again from: {} after a disk CRC mismatch", segmentName,
+          tableNameWithType, tarFile);
+      indexDir = untarAndMoveSegment(predownloadSegmentInfo, tarFile, tempRootDir);
+      if (SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, tableNameWithType, segmentName, serverMetrics)) {
+        return;
+      }
+    }
+    FileUtils.deleteQuietly(indexDir);
+    throw new IOException(
+        String.format("Predownloaded segment: %s of table: %s does not match its CRC: %d when read from disk",
+            segmentName, tableNameWithType, expectedCrc));
   }
 
   /// The untar synced each file's contents, but not the directory entries it created nor the segment's entry in the

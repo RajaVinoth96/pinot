@@ -39,6 +39,7 @@ import org.apache.pinot.common.metadata.segment.SegmentZKMetadata;
 import org.apache.pinot.common.metrics.ServerMetrics;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.common.utils.fetcher.SegmentFetcherFactory;
+import org.apache.pinot.segment.local.utils.CrcUtils;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
 import org.apache.pinot.spi.config.table.TableConfig;
 import org.apache.pinot.spi.env.CommonsConfigurationUtils;
@@ -588,6 +589,90 @@ public class PredownloadSchedulerTest {
       fileUtils.verify(() -> org.apache.pinot.common.utils.FileUtils.syncDirectory(indexDir.getParentFile()));
       assertTrue(new File(indexDir, "v3/columns.psf").isFile());
     }
+  }
+
+  @Test
+  public void testPredownloadVerifiesCrcFromDisk()
+      throws Exception {
+    File testFolder = new File(FileUtils.getTempDirectory(), "predownloadCrcMatchTest");
+    PredownloadSegmentInfo segment = setUpCrcVerification(testFolder);
+    File tarFile = new File(testFolder, "source.tar.gz");
+
+    try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class)) {
+      mockDeepStoreDownload(sfMock, tarFile);
+      // The real read from disk matches the CRC recorded in ZK.
+      _predownloadScheduler.downloadSegment(segment);
+    }
+    assertFalse(_predownloadScheduler._failedSegments.contains(SEGMENT_NAME));
+    assertTrue(new File(segment.getSegmentDataDir(_predownloadTableInfo), "columns.psf").isFile());
+  }
+
+  @Test
+  public void testPredownloadFailsWhenDiskCrcStillMismatches()
+      throws Exception {
+    File testFolder = new File(FileUtils.getTempDirectory(), "predownloadCrcMismatchTest");
+    PredownloadSegmentInfo segment = setUpCrcVerification(testFolder);
+    File tarFile = new File(testFolder, "source.tar.gz");
+
+    AtomicInteger numDiskReads = new AtomicInteger();
+    try (MockedStatic<SegmentFetcherFactory> sfMock = mockStatic(SegmentFetcherFactory.class);
+        MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
+      mockDeepStoreDownload(sfMock, tarFile);
+      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(any(File.class))).thenAnswer(invocation -> {
+        numDiskReads.incrementAndGet();
+        return segment.getCrc() + 1;
+      });
+      assertThrows(IOException.class, () -> _predownloadScheduler.downloadSegment(segment));
+    }
+    // Untarred again from the local tar and checked once more, then deleted and left for the server to download.
+    assertEquals(numDiskReads.get(), 2);
+    assertTrue(_predownloadScheduler._failedSegments.contains(SEGMENT_NAME));
+    assertFalse(segment.getSegmentDataDir(_predownloadTableInfo).exists());
+  }
+
+  /// Builds a scheduler with the disk CRC check enabled, a segment tar at `testFolder/source.tar.gz` and a segment
+  /// whose ZK CRC is the CRC of that segment.
+  private PredownloadSegmentInfo setUpCrcVerification(File testFolder)
+      throws Exception {
+    String propertiesFilePath =
+        this.getClass().getClassLoader().getResource(SAMPLE_PROPERTIES_FILE_NAME).getPath();
+    PropertiesConfiguration properties = CommonsConfigurationUtils.fromPath(propertiesFilePath);
+    properties.setProperty("pinot.server.instance.verify.segment.crc.from.disk", true);
+    setUp(properties);
+    Field metricsField = PredownloadScheduler.class.getDeclaredField("_predownloadMetrics");
+    metricsField.setAccessible(true);
+    metricsField.set(_predownloadScheduler, mock(PredownloadMetrics.class));
+
+    FileUtils.deleteQuietly(testFolder);
+    File dataDir = new File(testFolder, "data");
+    dataDir.mkdirs();
+    when(_predownloadTableInfo.getInstanceDataManagerConfig()).thenReturn(_instanceDataManagerConfig);
+    when(_predownloadTableInfo.getTableConfig()).thenReturn(_tableConfig);
+    when(_instanceDataManagerConfig.getInstanceDataDir()).thenReturn(testFolder.getAbsolutePath());
+    when(_tableConfig.getTableName()).thenReturn(dataDir.getName());
+
+    File segmentDir = new File(testFolder, SEGMENT_NAME);
+    FileUtils.writeStringToFile(new File(segmentDir, "columns.psf"), "segment data", StandardCharsets.UTF_8);
+    long crc = CrcUtils.computeCrc(segmentDir);
+    TarCompressionUtils.createCompressedTarFile(segmentDir, new File(testFolder, "source.tar.gz"));
+
+    SegmentZKMetadata zkMetadata = createSegmentZKMetadata();
+    zkMetadata.setCrc(crc);
+    zkMetadata.setTier(null);
+    PredownloadSegmentInfo segment = new PredownloadSegmentInfo(TABLE_NAME, SEGMENT_NAME);
+    segment.updateSegmentInfo(zkMetadata);
+    injectSegmentState(_predownloadScheduler, List.of(segment), Map.of(TABLE_NAME, _predownloadTableInfo));
+    return segment;
+  }
+
+  /// Makes the deep store download write `tarFile` to the requested location.
+  private static void mockDeepStoreDownload(MockedStatic<SegmentFetcherFactory> sfMock, File tarFile) {
+    sfMock.when(() -> SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(anyString(), any(File.class), anyString()))
+        .thenAnswer(invocation -> {
+          File destination = invocation.getArgument(1);
+          FileUtils.copyFile(tarFile, destination);
+          return null;
+        });
   }
 
   @Test
