@@ -1690,9 +1690,9 @@ public abstract class BaseTableDataManager implements TableDataManager {
     }
   }
 
-  @VisibleForTesting
   /// When enabled by [InstanceDataManagerConfig#shouldVerifySegmentCrcFromDisk()], checks the downloaded segment
-  /// against its ZK CRC by reading it back from disk with direct I/O, before it is loaded.
+  /// against its recorded CRC (from ZK, or from its `creation.meta` while ZK has none) by reading it back from disk
+  /// with direct I/O, before it is loaded.
   ///
   /// On a mismatch the segment is untarred again from the local tar, when there is one, and checked once more: the
   /// new files are written again, usually to different blocks. If it still does not match, or there is no local tar to
@@ -1726,6 +1726,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
             _tableNameWithType, expectedCrc));
   }
 
+  @VisibleForTesting
   File untarAndMoveSegment(String segmentName, File segmentTarFile, File tempRootDir)
       throws IOException {
     return moveSegment(segmentName, untarSegment(segmentName, segmentTarFile, tempRootDir));
