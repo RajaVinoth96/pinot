@@ -1559,6 +1559,8 @@ public abstract class BaseTableDataManager implements TableDataManager {
       long downloadStartTime = System.currentTimeMillis();
       try {
         File untarredSegmentDir;
+        // Stays null for streamed download-untar, which never writes the tar to local disk
+        File segmentTarFile = null;
         if (_isStreamSegmentDownloadUntar && zkMetadata.getCrypterName() == null) {
           _logger.info("Downloading segment: {} using streamed download-untar with maxStreamRateInByte: {}",
               segmentName, _streamSegmentDownloadUntarRateLimitBytesPerSec);
@@ -1573,13 +1575,14 @@ public abstract class BaseTableDataManager implements TableDataManager {
                 ServerMeter.SEGMENT_STREAMED_DOWNLOAD_UNTAR_FAILURES, failedAttempts.get());
           }
         } else {
-          File segmentTarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION);
+          segmentTarFile = new File(tempRootDir, segmentName + TarCompressionUtils.TAR_COMPRESSED_FILE_EXTENSION);
           SegmentFetcherFactory.fetchAndDecryptSegmentToLocal(downloadUrl, segmentTarFile, zkMetadata.getCrypterName());
           _logger.info("Downloaded tarred segment: {} from: {} to: {}, file length: {}", segmentName, downloadUrl,
               segmentTarFile, segmentTarFile.length());
           untarredSegmentDir = untarSegment(segmentName, segmentTarFile, tempRootDir);
         }
         File indexDir = moveSegment(segmentName, untarredSegmentDir);
+        indexDir = verifyDownloadedSegmentFromDisk(zkMetadata, indexDir, segmentTarFile, tempRootDir);
         _logger.info("Downloaded segment: {} from: {} to: {}", segmentName, downloadUrl, indexDir);
         return indexDir;
       } catch (Exception e) {
@@ -1634,6 +1637,7 @@ public abstract class BaseTableDataManager implements TableDataManager {
       _logger.info("Downloaded tarred segment: {} from peers to: {}, file length: {}", segmentName, segmentTarFile,
           segmentTarFile.length());
       File indexDir = untarAndMoveSegment(segmentName, segmentTarFile, tempRootDir);
+      indexDir = verifyDownloadedSegmentFromDisk(zkMetadata, indexDir, segmentTarFile, tempRootDir);
       _logger.info("Downloaded segment: {} from peers to: {}", segmentName, indexDir);
       return indexDir;
     } catch (Exception e) {
@@ -1687,6 +1691,37 @@ public abstract class BaseTableDataManager implements TableDataManager {
   }
 
   @VisibleForTesting
+  /// When enabled by [InstanceDataManagerConfig#shouldVerifySegmentCrcFromDisk()], checks the downloaded segment
+  /// against its ZK CRC by reading it back from disk with direct I/O, before it is loaded.
+  ///
+  /// On a mismatch the segment is untarred again from the local tar, when there is one, and checked once more: the
+  /// new files are written again, usually to different blocks. If it still does not match, or there is no local tar to
+  /// untar from, the segment is deleted and the download fails, so a segment whose bytes on disk are wrong is never
+  /// loaded. Callers then fall back to their usual handling of a failed download (another source, or a retry).
+  private File verifyDownloadedSegmentFromDisk(SegmentZKMetadata zkMetadata, File indexDir,
+      @Nullable File segmentTarFile, File tempRootDir)
+      throws IOException {
+    if (!_instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()) {
+      return indexDir;
+    }
+    String segmentName = zkMetadata.getSegmentName();
+    long expectedCrc = zkMetadata.getCrc();
+    if (SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, _tableNameWithType, segmentName, _serverMetrics)) {
+      return indexDir;
+    }
+    if (segmentTarFile != null && segmentTarFile.exists()) {
+      _logger.warn("Untarring segment: {} again from: {} after a disk CRC mismatch", segmentName, segmentTarFile);
+      indexDir = untarAndMoveSegment(segmentName, segmentTarFile, tempRootDir);
+      if (SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, _tableNameWithType, segmentName, _serverMetrics)) {
+        return indexDir;
+      }
+    }
+    FileUtils.deleteQuietly(indexDir);
+    throw new IOException(
+        String.format("Downloaded segment: %s of table: %s does not match its CRC: %d when read from disk", segmentName,
+            _tableNameWithType, expectedCrc));
+  }
+
   File untarAndMoveSegment(String segmentName, File segmentTarFile, File tempRootDir)
       throws IOException {
     return moveSegment(segmentName, untarSegment(segmentName, segmentTarFile, tempRootDir));

@@ -91,6 +91,14 @@ public interface InstanceDataManagerConfig {
 
   boolean shouldCheckCRCOnSegmentLoad();
 
+  /// Whether to verify a segment's CRC by reading its files from the storage device with direct I/O (bypassing the OS
+  /// page cache) after it is built for commit or downloaded, before it is committed or served. This detects bytes that
+  /// the device stored incorrectly even though the write and fsync succeeded. It reads the whole segment once, so it is
+  /// off by default.
+  default boolean shouldVerifySegmentCrcFromDisk() {
+    return false;
+  }
+
   boolean isDimensionTablePreloadDisabled();
 
   /// Whether to upload a metadata tar sidecar with each committed REALTIME segment. Needs the direct server-to-store

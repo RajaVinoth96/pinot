@@ -107,6 +107,8 @@ public enum ServerMeter implements AbstractMetrics.Meter {
   SEGMENT_DOWNLOAD_FROM_REMOTE_FAILURES("segments", false),
   SEGMENT_DOWNLOAD_FROM_PEERS_FAILURES("segments", false),
   SEGMENT_BUILD_WITH_CRC_MISMATCH("segments", false),
+  // A built or downloaded segment whose CRC, read from disk with direct I/O, does not match its recorded CRC
+  SEGMENT_DISK_CRC_MISMATCH("segments", false),
   SEGMENT_BUILD_FAILURE("segments", false),
   SEGMENT_UPLOAD_FAILURE("segments", false),
   SEGMENT_UPLOAD_SUCCESS("segments", false),

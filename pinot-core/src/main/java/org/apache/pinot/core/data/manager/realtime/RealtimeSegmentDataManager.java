@@ -54,6 +54,7 @@ import org.apache.pinot.common.utils.LLCSegmentName;
 import org.apache.pinot.common.utils.PauselessConsumptionUtils;
 import org.apache.pinot.common.utils.TarCompressionUtils;
 import org.apache.pinot.core.data.manager.BaseTableDataManager;
+import org.apache.pinot.core.data.manager.SegmentDiskCrcVerifier;
 import org.apache.pinot.core.data.manager.SegmentOperationsTaskContext;
 import org.apache.pinot.core.data.manager.SegmentOperationsTaskType;
 import org.apache.pinot.core.data.manager.realtime.RealtimeConsumptionRateManager.ConsumptionRateLimiter;
@@ -1326,6 +1327,34 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
 
   @VisibleForTesting
   @Nullable
+  /// When enabled by [InstanceDataManagerConfig#shouldVerifySegmentCrcFromDisk()], checks the just-built segment
+  /// against the CRC recorded in its `creation.meta` (the CRC that is committed to ZK) by reading it back from disk
+  /// with direct I/O. A mismatch fails the build, so the segment is neither committed nor used to replace the
+  /// consuming segment: the committer does not commit it, and a replica building its own copy downloads the committed
+  /// segment instead.
+  private void verifyBuiltSegmentFromDisk(File indexDir)
+      throws SegmentBuildFailureException {
+    InstanceDataManagerConfig instanceDataManagerConfig = _realtimeTableDataManager.getInstanceDataManagerConfig();
+    if (instanceDataManagerConfig == null || !instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()) {
+      return;
+    }
+    boolean matches;
+    try {
+      long expectedCrc = SegmentDiskCrcVerifier.readCrcFromCreationMeta(indexDir);
+      matches = SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, _tableNameWithType, _segmentNameStr,
+          _serverMetrics);
+    } catch (Exception e) {
+      String errorMessage = "Caught exception while verifying the CRC of segment: " + _segmentNameStr + " from disk";
+      reportSegmentBuildFailure(errorMessage, e);
+      throw new SegmentBuildFailureException(errorMessage, e);
+    }
+    if (!matches) {
+      String errorMessage = "Built segment: " + _segmentNameStr + " does not match its CRC when read from disk";
+      reportSegmentBuildFailure(errorMessage, null);
+      throw new SegmentBuildFailureException(errorMessage);
+    }
+  }
+
   protected SegmentBuildDescriptor buildSegmentInternal(boolean forCommit)
       throws SegmentBuildFailureException {
     if (shouldReleaseSemaphoreBeforeBuild()) {
@@ -1422,6 +1451,7 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
         reportSegmentBuildFailure(errorMessage, e);
         throw new SegmentBuildFailureException(errorMessage, e);
       }
+      verifyBuiltSegmentFromDisk(indexDir);
 
       long segmentSizeBytes = FileUtils.sizeOfDirectory(indexDir);
       _serverMetrics.setValueOfTableGauge(_clientId, ServerGauge.LAST_REALTIME_SEGMENT_CREATION_DURATION_SECONDS,

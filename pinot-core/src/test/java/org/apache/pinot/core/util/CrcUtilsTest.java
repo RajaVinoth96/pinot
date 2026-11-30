@@ -28,6 +28,7 @@ import java.net.URL;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Random;
 import org.apache.commons.io.FileUtils;
 import org.apache.pinot.plugin.inputformat.csv.CSVRecordReaderConfig;
 import org.apache.pinot.segment.local.segment.creator.SegmentTestUtils;
@@ -83,6 +84,24 @@ public class CrcUtilsTest {
   public void tearDown()
       throws IOException {
     FileUtils.deleteDirectory(INDEX_DIR);
+  }
+
+  @Test
+  public void testComputeCrcFromDiskMatchesComputeCrc()
+      throws IOException {
+    // Sizes around the 4 KiB block size and the 1 MiB read size, plus an empty file and a nested directory, so that
+    // partial blocks and multi-read files are covered.
+    int[] sizes = {0, 1, 4095, 4096, 4097, (1 << 20) + 5, 3 * (1 << 20)};
+    Random random = new Random(42);
+    File nestedDir = new File(INDEX_DIR, "v3");
+    FileUtils.forceMkdir(nestedDir);
+    for (int i = 0; i < sizes.length; i++) {
+      byte[] bytes = new byte[sizes[i]];
+      random.nextBytes(bytes);
+      FileUtils.writeByteArrayToFile(new File(i % 2 == 0 ? INDEX_DIR : nestedDir, "file" + i), bytes);
+    }
+
+    assertEquals(CrcUtils.computeCrcFromDisk(INDEX_DIR), CrcUtils.computeCrc(INDEX_DIR));
   }
 
   @Test

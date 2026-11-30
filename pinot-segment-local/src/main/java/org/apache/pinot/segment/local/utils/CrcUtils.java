@@ -19,10 +19,16 @@
 package org.apache.pinot.segment.local.utils;
 
 import com.google.common.base.Preconditions;
+import com.sun.nio.file.ExtendedOpenOption;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -30,6 +36,7 @@ import java.util.List;
 import java.util.zip.Adler32;
 import java.util.zip.Checksum;
 import org.apache.pinot.segment.spi.V1Constants;
+import org.apache.pinot.segment.spi.memory.CleanerUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -41,6 +48,7 @@ public class CrcUtils {
 
   private static final Logger LOGGER = LoggerFactory.getLogger(CrcUtils.class);
   private static final int BUFFER_SIZE = 65536;
+  private static final int DIRECT_IO_BUFFER_SIZE = 1 << 20;
   private static final String CRC_FILE_EXTENSTION = ".crc";
   private static final List<String> DATA_FILE_EXTENSIONS = Arrays.asList(".fwd", ".dict");
 
@@ -50,6 +58,71 @@ public class CrcUtils {
     collectFiles(indexDir, allNormalFiles, false);
     Collections.sort(allNormalFiles);
     return crcForFiles(allNormalFiles);
+  }
+
+  /// Computes the same CRC as [#computeCrc] (same files, same order, same checksum), but reads every file with direct
+  /// I/O (`O_DIRECT`) so the bytes come from the storage device instead of the OS page cache.
+  ///
+  /// Right after a segment is written, the page cache still holds the bytes Pinot wrote, so a normal read returns them
+  /// even if the device stored something else. Comparing this value with the CRC recorded for the segment detects bytes
+  /// that are wrong on the device.
+  /// @param indexDir the segment directory
+  /// @return the CRC of the segment files as read from the storage device
+  /// @throws UnsupportedOperationException if the file system does not support direct I/O
+  /// @throws IOException if a file cannot be read
+  public static long computeCrcFromDisk(File indexDir)
+      throws IOException {
+    List<File> allNormalFiles = new ArrayList<>();
+    collectFiles(indexDir, allNormalFiles, false);
+    Collections.sort(allNormalFiles);
+
+    Checksum checksum = new Adler32();
+    ByteBuffer allocated = null;
+    try {
+      ByteBuffer buffer = null;
+      int blockSize = 0;
+      int readLength = 0;
+      for (File file : allNormalFiles) {
+        Path path = file.toPath();
+        FileChannel channel;
+        try {
+          channel = FileChannel.open(path, StandardOpenOption.READ, ExtendedOpenOption.DIRECT);
+        } catch (UnsupportedOperationException | IOException e) {
+          throw new UnsupportedOperationException("Direct I/O is not supported for file: " + file, e);
+        }
+        try (FileChannel directChannel = channel) {
+          if (buffer == null) {
+            // Direct I/O needs the buffer address, the file offset and the read length aligned to the block size.
+            blockSize = Math.toIntExact(Files.getFileStore(path).getBlockSize());
+            readLength = Math.max(blockSize, DIRECT_IO_BUFFER_SIZE / blockSize * blockSize);
+            allocated = ByteBuffer.allocateDirect(readLength + blockSize);
+            buffer = allocated.alignedSlice(blockSize);
+          }
+          long position = 0;
+          while (true) {
+            buffer.clear().limit(readLength);
+            int numBytesRead = directChannel.read(buffer, position);
+            if (numBytesRead <= 0) {
+              break;
+            }
+            buffer.flip();
+            checksum.update(buffer);
+            position += numBytesRead;
+            if (numBytesRead % blockSize != 0) {
+              // A partial block is only returned at the end of the file.
+              break;
+            }
+          }
+        }
+      }
+    } finally {
+      if (allocated != null) {
+        CleanerUtil.cleanQuietly(allocated);
+      }
+    }
+    long crc = checksum.getValue();
+    LOGGER.info("Computed crc from disk = {}, based on files {}", crc, allNormalFiles);
+    return crc;
   }
 
   public static long computeDataCrc(File indexDir) throws IOException {

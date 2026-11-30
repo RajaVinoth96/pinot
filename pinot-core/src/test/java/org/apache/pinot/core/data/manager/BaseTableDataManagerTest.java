@@ -62,6 +62,7 @@ import org.apache.pinot.segment.local.indexsegment.immutable.ImmutableSegmentLoa
 import org.apache.pinot.segment.local.segment.creator.impl.SegmentIndexCreationDriverImpl;
 import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
+import org.apache.pinot.segment.local.utils.CrcUtils;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottler;
 import org.apache.pinot.segment.local.utils.SegmentOperationsThrottlerSet;
@@ -1429,6 +1430,69 @@ public class BaseTableDataManagerTest {
     }
     assertFalse(indexDir.exists());
     assertEquals(new SegmentMetadataImpl(tierDataDir).getTotalDocs(), 5);
+  }
+
+  @Test
+  public void testDownloadVerifiesCrcFromDisk()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    InstanceDataManagerConfig instanceDataManagerConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()).thenReturn(true);
+    BaseTableDataManager tableDataManager = createTableManager(instanceDataManagerConfig);
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+
+    try (MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
+      tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
+      // The downloaded files read from disk match the CRC recorded in ZK.
+      crcUtils.verify(() -> CrcUtils.computeCrcFromDisk(dataDir));
+    }
+    assertEquals(tableDataManager.getNumSegments(), 1);
+  }
+
+  @Test
+  public void testDownloadUntarsAgainAfterDiskCrcMismatch()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    InstanceDataManagerConfig instanceDataManagerConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()).thenReturn(true);
+    BaseTableDataManager tableDataManager = createTableManager(instanceDataManagerConfig);
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+
+    try (MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
+      // The first read from disk does not match; the copy untarred again from the local tar does.
+      AtomicInteger numDiskReads = new AtomicInteger();
+      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(dataDir)).thenAnswer(invocation -> {
+        long crc = (long) invocation.callRealMethod();
+        return numDiskReads.incrementAndGet() == 1 ? crc + 1 : crc;
+      });
+      tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
+      assertEquals(numDiskReads.get(), 2);
+    }
+    assertEquals(tableDataManager.getNumSegments(), 1);
+    assertEquals(new SegmentMetadataImpl(dataDir).getTotalDocs(), 5);
+  }
+
+  @Test
+  public void testDownloadFailsWhenDiskCrcStillMismatches()
+      throws Exception {
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    InstanceDataManagerConfig instanceDataManagerConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()).thenReturn(true);
+    BaseTableDataManager tableDataManager = createTableManager(instanceDataManagerConfig);
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+
+    try (MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
+      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(dataDir)).thenReturn(zkMetadata.getCrc() + 1);
+      try {
+        tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
+        fail("Expected the download to fail when the segment read from disk does not match its CRC");
+      } catch (IOException e) {
+        assertTrue(e.getMessage().contains("does not match its CRC"), e.getMessage());
+      }
+    }
+    // The bad copy is deleted and never served.
+    assertFalse(dataDir.exists());
+    assertEquals(tableDataManager.getNumSegments(), 0);
   }
 
   @Test

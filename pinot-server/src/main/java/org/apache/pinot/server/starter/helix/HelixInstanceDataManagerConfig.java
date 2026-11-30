@@ -142,6 +142,10 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   private static final boolean DEFAULT_CHECK_CRC_ON_SEGMENT_LOAD = true;
   private static final String CHECK_CRC_ON_SEGMENT_LOAD = "check.crc.on.segment.load";
 
+  // Whether to verify the segment CRC by reading the files from disk with direct I/O after building or downloading
+  private static final boolean DEFAULT_VERIFY_SEGMENT_CRC_FROM_DISK = false;
+  private static final String VERIFY_SEGMENT_CRC_FROM_DISK = "verify.segment.crc.from.disk";
+
   private final PinotConfiguration _serverConfig;
   private final PinotConfiguration _upsertConfig;
   private final PinotConfiguration _dedupConfig;
@@ -366,6 +370,11 @@ public class HelixInstanceDataManagerConfig implements InstanceDataManagerConfig
   @Override
   public boolean shouldCheckCRCOnSegmentLoad() {
     return _serverConfig.getProperty(CHECK_CRC_ON_SEGMENT_LOAD, DEFAULT_CHECK_CRC_ON_SEGMENT_LOAD);
+  }
+
+  @Override
+  public boolean shouldVerifySegmentCrcFromDisk() {
+    return _serverConfig.getProperty(VERIFY_SEGMENT_CRC_FROM_DISK, DEFAULT_VERIFY_SEGMENT_CRC_FROM_DISK);
   }
 
   @Override
