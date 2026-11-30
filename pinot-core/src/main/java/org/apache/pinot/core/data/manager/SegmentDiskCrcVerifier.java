@@ -48,18 +48,13 @@ public final class SegmentDiskCrcVerifier {
 
   /// Compares the CRC of the segment files read from disk with `expectedCrc`.
   /// @param indexDir the segment directory
-  /// @param expectedCrc the CRC recorded for the segment (from ZK or `creation.meta`); a negative value means none
-  /// @return `false` if the CRC read from disk differs from `expectedCrc`, `true` if it matches or cannot be checked
-  ///         (no recorded CRC, or the file system does not support direct I/O)
+  /// @param expectedCrc the CRC recorded for the segment (from ZK or `creation.meta`)
+  /// @return `false` if the CRC read from disk differs from `expectedCrc`, `true` if it matches or the file system does
+  ///         not support direct I/O
   /// @throws IOException if a segment file cannot be read
   public static boolean verify(File indexDir, long expectedCrc, String tableNameWithType, String segmentName,
       ServerMetrics serverMetrics)
       throws IOException {
-    if (expectedCrc < 0) {
-      LOGGER.info("Skipping disk CRC check for segment: {} of table: {} as it has no recorded CRC", segmentName,
-          tableNameWithType);
-      return true;
-    }
     long diskCrc;
     try {
       diskCrc = CrcUtils.computeCrcFromDisk(indexDir);

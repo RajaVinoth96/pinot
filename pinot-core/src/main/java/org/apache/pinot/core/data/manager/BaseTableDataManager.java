@@ -1705,7 +1705,11 @@ public abstract class BaseTableDataManager implements TableDataManager {
       return indexDir;
     }
     String segmentName = zkMetadata.getSegmentName();
-    long expectedCrc = zkMetadata.getCrc();
+    // ZK holds a copy of the CRC in the segment's creation.meta. Prefer it, as it also confirms that the right version
+    // of the segment was downloaded; while a realtime segment is still committing, ZK has no CRC yet, so use the
+    // downloaded segment's creation.meta.
+    long zkCrc = zkMetadata.getCrc();
+    long expectedCrc = zkCrc >= 0 ? zkCrc : SegmentDiskCrcVerifier.readCrcFromCreationMeta(indexDir);
     if (SegmentDiskCrcVerifier.verify(indexDir, expectedCrc, _tableNameWithType, segmentName, _serverMetrics)) {
       return indexDir;
     }

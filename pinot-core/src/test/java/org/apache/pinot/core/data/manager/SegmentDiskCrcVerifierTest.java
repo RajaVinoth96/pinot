@@ -82,13 +82,6 @@ public class SegmentDiskCrcVerifierTest {
   }
 
   @Test
-  public void testNoRecordedCrcIsNotChecked()
-      throws IOException {
-    ServerMetrics serverMetrics = mock(ServerMetrics.class);
-    assertTrue(SegmentDiskCrcVerifier.verify(INDEX_DIR, Long.MIN_VALUE, TABLE_NAME, SEGMENT_NAME, serverMetrics));
-  }
-
-  @Test
   public void testDirectIoNotSupportedIsNotChecked()
       throws IOException {
     ServerMetrics serverMetrics = mock(ServerMetrics.class);

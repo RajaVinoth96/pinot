@@ -1496,6 +1496,36 @@ public class BaseTableDataManagerTest {
   }
 
   @Test
+  public void testDownloadWithoutZkCrcVerifiesAgainstCreationMeta()
+      throws Exception {
+    // While a realtime segment is still committing, its ZK metadata has no CRC yet.
+    SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
+    long creationMetaCrc = zkMetadata.getCrc();
+    zkMetadata.setCrc(-1);
+    InstanceDataManagerConfig instanceDataManagerConfig = createDefaultInstanceDataManagerConfig();
+    when(instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()).thenReturn(true);
+    BaseTableDataManager tableDataManager = createTableManager(instanceDataManagerConfig);
+    File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
+
+    try (MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
+      // The segment is still checked, against the CRC in its own creation.meta.
+      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(dataDir)).thenReturn(creationMetaCrc + 1);
+      try {
+        tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
+        fail("Expected the download to fail when the segment read from disk does not match its creation.meta CRC");
+      } catch (IOException e) {
+        assertTrue(e.getMessage().contains("does not match its CRC: " + creationMetaCrc), e.getMessage());
+      }
+    }
+    assertFalse(dataDir.exists());
+    assertEquals(tableDataManager.getNumSegments(), 0);
+
+    // With the real read from disk, the segment matches its creation.meta CRC and is loaded.
+    tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
+    assertEquals(tableDataManager.getNumSegments(), 1);
+  }
+
+  @Test
   public void testDownloadAndLoadSegmentSyncsBeforeRegistering()
       throws Exception {
     SegmentZKMetadata zkMetadata = createRawSegment(SegmentVersion.v3, 5);
