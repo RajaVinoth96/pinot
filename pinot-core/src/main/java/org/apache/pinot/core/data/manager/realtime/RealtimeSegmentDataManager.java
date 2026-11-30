@@ -1325,14 +1325,13 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     return _segmentBuildDescriptor;
   }
 
-  @VisibleForTesting
-  @Nullable
   /// When enabled by [InstanceDataManagerConfig#shouldVerifySegmentCrcFromDisk()], checks the just-built segment
   /// against the CRC recorded in its `creation.meta` (the CRC that is committed to ZK) by reading it back from disk
   /// with direct I/O. A mismatch fails the build, so the segment is neither committed nor used to replace the
   /// consuming segment: the committer does not commit it, and a replica building its own copy downloads the committed
   /// segment instead.
-  private void verifyBuiltSegmentFromDisk(File indexDir)
+  @VisibleForTesting
+  void verifyBuiltSegmentFromDisk(File indexDir)
       throws SegmentBuildFailureException {
     InstanceDataManagerConfig instanceDataManagerConfig = _realtimeTableDataManager.getInstanceDataManagerConfig();
     if (instanceDataManagerConfig == null || !instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()) {
@@ -1355,6 +1354,8 @@ public class RealtimeSegmentDataManager extends SegmentDataManager {
     }
   }
 
+  @VisibleForTesting
+  @Nullable
   protected SegmentBuildDescriptor buildSegmentInternal(boolean forCommit)
       throws SegmentBuildFailureException {
     if (shouldReleaseSemaphoreBeforeBuild()) {

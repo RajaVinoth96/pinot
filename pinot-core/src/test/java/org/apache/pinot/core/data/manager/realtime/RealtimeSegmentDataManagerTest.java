@@ -19,11 +19,14 @@
 package org.apache.pinot.core.data.manager.realtime;
 
 import java.io.Closeable;
+import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.LinkedList;
@@ -63,8 +66,10 @@ import org.apache.pinot.segment.local.segment.index.loader.IndexLoadingConfig;
 import org.apache.pinot.segment.local.segment.readers.GenericRowRecordReader;
 import org.apache.pinot.segment.local.upsert.PartitionUpsertMetadataManager;
 import org.apache.pinot.segment.local.upsert.UpsertContext;
+import org.apache.pinot.segment.local.utils.CrcUtils;
 import org.apache.pinot.segment.local.utils.SegmentLocks;
 import org.apache.pinot.segment.local.utils.ServerReloadJobStatusCache;
+import org.apache.pinot.segment.spi.V1Constants;
 import org.apache.pinot.segment.spi.creator.SegmentGeneratorConfig;
 import org.apache.pinot.segment.spi.index.metadata.SegmentMetadataImpl;
 import org.apache.pinot.spi.config.instance.InstanceDataManagerConfig;
@@ -116,6 +121,7 @@ import static org.testng.Assert.assertEquals;
 import static org.testng.Assert.assertFalse;
 import static org.testng.Assert.assertThrows;
 import static org.testng.Assert.assertTrue;
+import static org.testng.Assert.fail;
 
 
 // TODO Re-write this test using the stream abstraction
@@ -665,6 +671,56 @@ public class RealtimeSegmentDataManagerTest {
     return new FakeRealtimeSegmentDataManager(segmentZKMetadata, tableConfig, tableDataManager,
         new File(TEMP_DIR, REALTIME_TABLE_NAME).getAbsolutePath(), schema, llcSegmentName,
         _partitionGroupIdToConsumerCoordinatorMap, serverMetrics, timeSupplier);
+  }
+
+  @Test
+  public void testBuiltSegmentMatchingDiskCrcPasses()
+      throws Exception {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createFakeSegmentManager()) {
+      enableDiskCrcVerification(segmentDataManager);
+      File indexDir = createBuiltSegmentDir(0);
+      // Reads the segment back from disk with direct I/O; it matches the CRC in creation.meta.
+      segmentDataManager.verifyBuiltSegmentFromDisk(indexDir);
+    }
+  }
+
+  @Test
+  public void testBuiltSegmentDiskCrcMismatchFailsBuild()
+      throws Exception {
+    try (FakeRealtimeSegmentDataManager segmentDataManager = createFakeSegmentManager()) {
+      enableDiskCrcVerification(segmentDataManager);
+      // creation.meta records a CRC that the files on disk do not have.
+      File indexDir = createBuiltSegmentDir(1);
+      try {
+        segmentDataManager.verifyBuiltSegmentFromDisk(indexDir);
+        fail("Expected the build to fail when the segment read from disk does not match its CRC");
+      } catch (SegmentBuildFailureException e) {
+        assertTrue(e.getMessage().contains("does not match its CRC"), e.getMessage());
+      }
+    }
+  }
+
+  private static void enableDiskCrcVerification(FakeRealtimeSegmentDataManager segmentDataManager) {
+    InstanceDataManagerConfig instanceDataManagerConfig = mock(InstanceDataManagerConfig.class);
+    when(instanceDataManagerConfig.shouldVerifySegmentCrcFromDisk()).thenReturn(true);
+    when(segmentDataManager.getTableDataManager().getInstanceDataManagerConfig()).thenReturn(
+        instanceDataManagerConfig);
+  }
+
+  /// Creates a segment directory with one data file and a creation.meta whose CRC is the files' CRC plus `crcOffset`.
+  private static File createBuiltSegmentDir(long crcOffset)
+      throws IOException {
+    File indexDir = new File(TEMP_DIR, "builtSegment");
+    FileUtils.deleteQuietly(indexDir);
+    FileUtils.writeStringToFile(new File(indexDir, V1Constants.INDEX_FILE_NAME), "segment data",
+        StandardCharsets.UTF_8);
+    long crc = CrcUtils.computeCrc(indexDir) + crcOffset;
+    try (DataOutputStream output = new DataOutputStream(
+        new FileOutputStream(new File(indexDir, V1Constants.SEGMENT_CREATION_META)))) {
+      output.writeLong(crc);
+      output.writeLong(System.currentTimeMillis());
+    }
+    return indexDir;
   }
 
   @Test

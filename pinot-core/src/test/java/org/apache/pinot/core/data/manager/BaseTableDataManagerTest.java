@@ -1482,13 +1482,19 @@ public class BaseTableDataManagerTest {
     File dataDir = tableDataManager.getSegmentDataDir(SEGMENT_NAME);
 
     try (MockedStatic<CrcUtils> crcUtils = mockStatic(CrcUtils.class, CALLS_REAL_METHODS)) {
-      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(dataDir)).thenReturn(zkMetadata.getCrc() + 1);
+      AtomicInteger numDiskReads = new AtomicInteger();
+      crcUtils.when(() -> CrcUtils.computeCrcFromDisk(dataDir)).thenAnswer(invocation -> {
+        numDiskReads.incrementAndGet();
+        return zkMetadata.getCrc() + 1;
+      });
       try {
         tableDataManager.downloadAndLoadSegment(zkMetadata, new IndexLoadingConfig());
         fail("Expected the download to fail when the segment read from disk does not match its CRC");
       } catch (IOException e) {
         assertTrue(e.getMessage().contains("does not match its CRC"), e.getMessage());
       }
+      // The segment was untarred again from the local tar and checked once more before failing.
+      assertEquals(numDiskReads.get(), 2);
     }
     // The bad copy is deleted and never served.
     assertFalse(dataDir.exists());

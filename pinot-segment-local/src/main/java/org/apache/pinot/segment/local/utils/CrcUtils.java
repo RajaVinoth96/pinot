@@ -81,7 +81,6 @@ public class CrcUtils {
     try {
       ByteBuffer buffer = null;
       int blockSize = 0;
-      int readLength = 0;
       for (File file : allNormalFiles) {
         Path path = file.toPath();
         FileChannel channel;
@@ -92,15 +91,16 @@ public class CrcUtils {
         }
         try (FileChannel directChannel = channel) {
           if (buffer == null) {
-            // Direct I/O needs the buffer address, the file offset and the read length aligned to the block size.
+            // Direct I/O needs the buffer address, the file offset and the read length aligned to the block size. The
+            // read length, 1 MiB, is a multiple of any power-of-two block size up to 1 MiB; the extra block leaves
+            // room to start the buffer at an aligned address.
             blockSize = Math.toIntExact(Files.getFileStore(path).getBlockSize());
-            readLength = Math.max(blockSize, DIRECT_IO_BUFFER_SIZE / blockSize * blockSize);
-            allocated = ByteBuffer.allocateDirect(readLength + blockSize);
+            allocated = ByteBuffer.allocateDirect(DIRECT_IO_BUFFER_SIZE + blockSize);
             buffer = allocated.alignedSlice(blockSize);
           }
           long position = 0;
           while (true) {
-            buffer.clear().limit(readLength);
+            buffer.clear().limit(DIRECT_IO_BUFFER_SIZE);
             int numBytesRead = directChannel.read(buffer, position);
             if (numBytesRead <= 0) {
               break;
