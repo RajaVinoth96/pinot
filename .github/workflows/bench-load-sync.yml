@@ -1,0 +1,88 @@
+#
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+#
+# Benchmark-only workflow for the load-path sync of the durable segment flush PR. Lives on a bench/** branch of a fork;
+# not for upstream. Runs BenchmarkSegmentLoadSync (download and reload, sync.segment.on.load true vs false) on one
+# Linux runner, for a 123 MB and a 2.1 GB segment.
+name: bench-load-sync
+on:
+  push:
+    branches: [ 'bench/load-sync' ]
+  workflow_dispatch:
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    env:
+      MVN_FLAGS: >-
+        -B -pl pinot-perf -am package -DskipTests -Dcheckstyle.skip -Dspotless.check.skip
+        -Dspotless.apply.skip -Dlicense.skip -Denforcer.skip -Djacoco.skip -Drat.skip -Dmaven.javadoc.skip
+      JVM_APPEND: >-
+        -XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.nio=ALL-UNNAMED
+        --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/java.lang=ALL-UNNAMED
+        --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/jdk.internal.misc=ALL-UNNAMED
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-java@v6
+        with:
+          java-version: 25
+          distribution: temurin
+          cache: maven
+      - name: Free disk space
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc && df -h /
+      - name: Record environment
+        run: |
+          mkdir -p results
+          {
+            uname -a; nproc; free -g; df -hT /tmp; java -version 2>&1
+            echo "head=$(git rev-parse HEAD)"
+            sysctl vm.dirty_background_ratio vm.dirty_ratio vm.dirty_expire_centisecs vm.dirty_writeback_centisecs
+          } > results/env.txt
+          cat results/env.txt
+      - name: Raw write throughput of the disk (dd, 1 GiB, fdatasync)
+        run: |
+          { dd if=/dev/zero of=/tmp/ddtest bs=1M count=1024 conv=fdatasync 2>&1 | tail -1; } | tee results/dd.txt
+          rm -f /tmp/ddtest
+      - name: Build
+        run: ./mvnw $MVN_FLAGS
+      - name: JMH 123 MB segment (warmup 2, 5 iterations)
+        run: |
+          java $JVM_APPEND -jar pinot-perf/target/benchmarks.jar BenchmarkSegmentLoadSync \
+            -p _numRows=500000 -p _rawPayloadLength=64 -wi 2 -i 5 -f 1 -jvmArgsAppend "$JVM_APPEND" \
+            -rf json -rff results/jmh-123mb.json 2>&1 | tee results/jmh-123mb.txt
+      - name: JMH 2.1 GB segment (warmup 2, 5 iterations)
+        run: |
+          java $JVM_APPEND -jar pinot-perf/target/benchmarks.jar BenchmarkSegmentLoadSync \
+            -p _numRows=2000000 -p _rawPayloadLength=512 -wi 2 -i 5 -f 1 -jvmArgsAppend "$JVM_APPEND" \
+            -rf json -rff results/jmh-2gb.json 2>&1 | tee results/jmh-2gb.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '## Load-path sync benchmark'
+            echo '```'
+            cat results/dd.txt 2>/dev/null
+            grep -hE '^Benchmark|BenchmarkSegmentLoadSync\.' results/jmh-*.txt | sort -u
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7.0.1
+        if: always()
+        with:
+          name: bench-results
+          path: results/
