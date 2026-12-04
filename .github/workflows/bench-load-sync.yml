@@ -62,14 +62,18 @@ jobs:
       - name: Build
         run: ./mvnw $MVN_FLAGS
       - name: JMH 123 MB segment (warmup 2, 5 iterations)
+        # bash (not the default shell) runs with pipefail, so a JMH failure is not hidden by tee
+        shell: bash
         run: |
           java $JVM_APPEND -jar pinot-perf/target/benchmarks.jar BenchmarkSegmentLoadSync \
-            -p _numRows=500000 -p _rawPayloadLength=64 -wi 2 -i 5 -f 1 -jvmArgsAppend "$JVM_APPEND" \
+            -p _numRows=500000 -p _rawPayloadLength=64 -wi 2 -i 5 -f 1 -foe true -jvmArgsAppend "$JVM_APPEND" \
             -rf json -rff results/jmh-123mb.json 2>&1 | tee results/jmh-123mb.txt
       - name: JMH 2.1 GB segment (warmup 2, 5 iterations)
+        # bash (not the default shell) runs with pipefail, so a JMH failure is not hidden by tee
+        shell: bash
         run: |
           java $JVM_APPEND -jar pinot-perf/target/benchmarks.jar BenchmarkSegmentLoadSync \
-            -p _numRows=2000000 -p _rawPayloadLength=512 -wi 2 -i 5 -f 1 -jvmArgsAppend "$JVM_APPEND" \
+            -p _numRows=2000000 -p _rawPayloadLength=512 -wi 2 -i 5 -f 1 -foe true -jvmArgsAppend "$JVM_APPEND" \
             -rf json -rff results/jmh-2gb.json 2>&1 | tee results/jmh-2gb.txt
       - name: Summary
         if: always()
